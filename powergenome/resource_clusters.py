@@ -982,7 +982,7 @@ def cluster_rows(
     # Preallocate new rows
     rows += [None] * drows
     # Preallocate new rows
-    Z = scipy.cluster.hierarchy.ward(by)
+    Z = scipy.cluster.hierarchy.ward(by.fillna(0))
     n = nrows + drows
     mask = np.ones(n, dtype=bool)
     for i, link in enumerate(Z[:drows, 0:2].astype(int)):

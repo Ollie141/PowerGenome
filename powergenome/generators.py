@@ -1492,6 +1492,135 @@ def calc_unit_cluster_values(
     return df_values
 
 
+# ---------------------------------------------------------------------------
+# Utility-based clustering helpers
+# ---------------------------------------------------------------------------
+
+# EPA AP-42 approximate CO2 emission factors (metric tonnes CO2 per MMBtu)
+_CO2_FACTORS_T_PER_MMBTU = {
+    "NG": 0.0531,
+    "BIT": 0.0936,
+    "SUB": 0.0966,
+    "LIG": 0.0976,
+    "RC": 0.0936,
+    "DFO": 0.0741,
+    "RFO": 0.0788,
+    "JF": 0.0694,
+    "KER": 0.0706,
+    "WO": 0.0788,
+}
+
+
+def _compute_top_n_co2_utilities(
+    units_model: pd.DataFrame,
+    plant_utility_map: pd.Series,
+    n: int,
+    capacity_col: str,
+) -> set:
+    """Return EIA utility IDs for the top-N utilities by approximate CO2 potential.
+
+    CO2 potential is estimated as capacity × heat_rate × co2_factor, where
+    co2_factor is looked up from EPA AP-42 values keyed on energy_source_code_1.
+    Ranking is global across all regions and technologies in the model.
+    """
+    df = units_model.reset_index()
+    df["utility_id_eia"] = df["plant_id_eia"].map(plant_utility_map)
+    df["co2_factor"] = (
+        df["energy_source_code_1"].map(_CO2_FACTORS_T_PER_MMBTU).fillna(0)
+    )
+    df["approx_co2"] = df[capacity_col] * df["heat_rate_mmbtu_mwh"] * df["co2_factor"]
+
+    utility_co2 = (
+        df.groupby("utility_id_eia")["approx_co2"]
+        .sum()
+        .sort_values(ascending=False)
+    )
+    top_n_ids = set(int(u) for u in utility_co2.head(n).index if pd.notna(u))
+    logger.info(
+        f"Top {n} utilities by approximate CO2 potential (utility_id_eia): "
+        + ", ".join(str(u) for u in sorted(top_n_ids))
+    )
+    return top_n_ids
+
+
+def _log_utility_cluster_expansion(
+    units_model: pd.DataFrame,
+    plant_utility_map: pd.Series,
+    target_utility_ids: set,
+    num_clusters: dict,
+    exclude_techs: set,
+    capacity_col: str,
+) -> None:
+    """Warn the user how many clusters will be created when
+    cluster_existing_by_utility is active, compared to the baseline.
+
+    For each (region, technology) group where targeted utilities are present,
+    the total clusters will be (n_targeted_utilities + 1) × num_clusters[tech]
+    instead of num_clusters[tech].
+    """
+    df = units_model.reset_index().copy()
+    df["utility_id_eia"] = df["plant_id_eia"].map(plant_utility_map)
+    df["_is_targeted"] = df["utility_id_eia"].apply(
+        lambda u: pd.notna(u) and int(u) in target_utility_ids
+    )
+
+    rows = []
+    for (region, tech), grp in df.groupby(["model_region", "technology"]):
+        if tech in exclude_techs:
+            continue
+        n = num_clusters.get(region, {}).get(tech)
+        if not n:  # None, 0, or missing → technology skipped or not clustered
+            continue
+        n_targeted = int(grp.loc[grp["_is_targeted"], "utility_id_eia"].nunique())
+        if n_targeted == 0:
+            continue
+        rows.append(
+            {
+                "region": region,
+                "technology": tech,
+                "n_targeted": n_targeted,
+                "n_per_group": n,
+                "total": (n_targeted + 1) * n,
+                "baseline": n,
+            }
+        )
+
+    if not rows:
+        logger.info(
+            "cluster_existing_by_utility is active but no targeted utilities were "
+            "found in any (region, technology) group. Check your utility IDs."
+        )
+        return
+
+    summary = pd.DataFrame(rows)
+    total_expanded = int(summary["total"].sum())
+    total_baseline = int(summary["baseline"].sum())
+
+    lines = [
+        "",
+        "WARNING: cluster_existing_by_utility is active. Cluster counts will expand",
+        "for (region, technology) groups where targeted utilities are present.",
+        "Format:  (utilities_present + 1 other) \u00d7 num_clusters = total  [baseline]",
+        "",
+    ]
+    for _, row in summary.iterrows():
+        lines.append(
+            f"  {row['region']:8s} / {row['technology']:45s}  "
+            f"({int(row['n_targeted'])}+1)"
+            f" \u00d7 {int(row['n_per_group'])} = {int(row['total']):4d}"
+            f"  [was {int(row['baseline'])}]"
+        )
+    lines += [
+        "",
+        f"  Total: {total_expanded} clusters  "
+        f"[was {total_baseline} without utility splitting]",
+        "",
+        "  To suppress splitting for specific technologies, add them to",
+        "  'cluster_existing_by_utility.exclude_technologies' in your settings.",
+    ]
+    logger.warning("\n".join(lines))
+
+
 def add_resource_tags(
     df: pd.DataFrame,
     model_tag_values: Dict[str, Dict[str, int]],
@@ -3589,15 +3718,109 @@ class GeneratorClusters:
         self.cluster_list = []
         alt_cluster_method = self.settings.get("alt_cluster_method") or {}
 
+        # --- utility-based clustering setup ---
+        _utility_cluster_cfg = self.settings.get("cluster_existing_by_utility") or {}
+        if _utility_cluster_cfg:
+            _plant_utility_map = (
+                self.plants_860[["plant_id_eia", "utility_id_eia"]]
+                .drop_duplicates("plant_id_eia")
+                .set_index("plant_id_eia")["utility_id_eia"]
+            )
+            if "top_n_co2" in _utility_cluster_cfg:
+                _target_utility_ids = _compute_top_n_co2_utilities(
+                    self.units_model,
+                    _plant_utility_map,
+                    _utility_cluster_cfg["top_n_co2"],
+                    self.settings["capacity_col"],
+                )
+            else:
+                _target_utility_ids = set(
+                    int(u) for u in _utility_cluster_cfg.get("utility_ids", [])
+                )
+            _exclude_techs = set(
+                _utility_cluster_cfg.get("exclude_technologies", [])
+            )
+            _log_utility_cluster_expansion(
+                self.units_model,
+                _plant_utility_map,
+                _target_utility_ids,
+                num_clusters,
+                _exclude_techs,
+                self.settings["capacity_col"],
+            )
+        else:
+            _plant_utility_map = None
+            _target_utility_ids = set()
+            _exclude_techs = set()
+
         for _, df in region_tech_grouped:
             region, tech = _
             grouped = group_units(df, self.settings)
             grouped["technology"] = tech
 
+            # Determine whether utility sub-grouping is active for this (region, tech)
+            _utility_split = bool(_target_utility_ids and tech not in _exclude_techs)
+            if _utility_split:
+                # Label each plant/unit as belonging to a targeted utility or "other"
+                _plant_ids = grouped.index.get_level_values("plant_id_eia")
+                _uid_series = _plant_ids.map(_plant_utility_map)
+                grouped["_utility_group"] = [
+                    str(int(u))
+                    if (pd.notna(u) and int(u) in _target_utility_ids)
+                    else "other"
+                    for u in _uid_series
+                ]
+
             # This is bad. Should be setting up a dictionary of objects that picks the
             # correct clustering method. Can't keep doing if statements as the number of
             # methods grows. CHANGE LATER.
-            if not alt_cluster_method:
+            if _utility_split:
+                # ---- utility sub-group clustering path -------------------------
+                # Each targeted utility (and the "other" remainder) is clustered
+                # independently using K-means with num_clusters[tech] clusters.
+                # Cluster labels are strings: "{utility_id}_{cluster_num}".
+                n = num_clusters[region][tech]
+                if n == 0:
+                    continue
+                _cluster_cols = ["Fixed_OM_Cost_per_MWyr", "heat_rate_mmbtu_mwh"]
+                sub_results = []
+                for utility_label, sub_df in grouped.groupby(
+                    "_utility_group", sort=False
+                ):
+                    sub_df = sub_df.copy()
+                    if n is None or n == len(sub_df):
+                        # No aggregation: each unit gets its own cluster
+                        sub_df["cluster"] = [
+                            f"{utility_label}_{i + 1}" for i in range(len(sub_df))
+                        ]
+                    else:
+                        actual_n = min(n, len(sub_df))
+                        if actual_n < n:
+                            logger.info(
+                                f"Utility sub-group '{utility_label}' for {tech} in "
+                                f"{region} has {len(sub_df)} units, fewer than "
+                                f"{n} clusters. Reducing to {actual_n}."
+                            )
+                        if actual_n == 1:
+                            sub_df["cluster"] = f"{utility_label}_1"
+                        else:
+                            km = cluster.KMeans(
+                                n_clusters=actual_n, random_state=6
+                            ).fit(
+                                preprocessing.StandardScaler().fit_transform(
+                                    sub_df[_cluster_cols]
+                                )
+                            )
+                            sub_df["cluster"] = [
+                                f"{utility_label}_{k + 1}" for k in km.labels_
+                            ]
+                    sub_results.append(sub_df)
+                if not sub_results:
+                    continue
+                grouped = pd.concat(sub_results)
+                # falls through to shared post-clustering code below
+
+            elif not alt_cluster_method:
                 # Allow users to set value as None and not cluster units, or when the
                 # num clusters is equal to the number of units.
                 if num_clusters[region][tech] is None or num_clusters[region][
@@ -3788,12 +4011,16 @@ class GeneratorClusters:
             ] * self.results.loc[derate_mask, "capacity_factor"].clip(0, 1)
 
         self.all_units = self.all_units.rename(columns={"model_region": "region"})
+        # Cluster labels are integers in the normal case but strings of the form
+        # "{utility_id}_{k}" when cluster_existing_by_utility is active.  Handle both.
         self.all_units["Resource"] = (
             self.all_units["region"]
             + "_"
             + snake_case_col(self.all_units["technology"])
             + "_"
-            + self.all_units["cluster"].astype(int).astype(str)
+            + self.all_units["cluster"].apply(
+                lambda x: str(x) if isinstance(x, str) else str(int(x))
+            )
         )
 
         if self.settings.get("extra_outputs"):

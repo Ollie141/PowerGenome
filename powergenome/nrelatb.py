@@ -853,7 +853,20 @@ def calc_om(
                 _df["Fixed_OM_Cost_per_MWyr"] = inflation_price_adjustment(
                     fixed + annual_capex, 2017, target_usd_year
                 )
-                _df["Var_OM_Cost_per_MWh"] = simple_o_m["Coal"]["variable_o_m_mwh"]
+
+                # Variable O&M from EPA IPM Platform v6, Chapter 4, Table 4-8 (2019$).
+                # Values are averages across NOx and mercury control variants within each
+                # SO2 control category:
+                #   No FGD:   avg of no-SO2 rows         = $2.85/MWh
+                #   With FGD: avg of wet FGD + dry FGD rows = $5.20/MWh
+                # Uses the same fgd array as the fixed O&M calculation above;
+                # plants where FGD status is unknown default to 0.5 (ambiguous case
+                # falls to the no-FGD value, consistent with conservative assumptions).
+                # https://www.epa.gov/system/files/documents/2023-03/Chapter%204%20-%20Generating%20Resources.pdf
+                coal_vom = 5.20 if np.mean(fgd) >= 0.5 else 2.85
+                _df["Var_OM_Cost_per_MWh"] = inflation_price_adjustment(
+                    coal_vom, 2019, target_usd_year
+                )
 
             if "Nuclear" in eia_tech:
                 num_units = len(_df)

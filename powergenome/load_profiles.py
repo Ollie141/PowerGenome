@@ -605,6 +605,23 @@ def load_usr_demand_profiles(settings):
                 cols = settings.get("model_regions")
             else:
                 cols = regional_load_sources.get("USER")
+            # If region_aggregations is set, aggregate constituent-zone columns
+            # into aggregate-zone columns before validation/reindex.
+            region_aggregations = settings.get("region_aggregations")
+            if region_aggregations:
+                zone_map = {
+                    ba: agg
+                    for agg, bas in region_aggregations.items()
+                    for ba in bas
+                }
+                rename = {
+                    col: zone_map[col]
+                    for col in hourly_load_profiles.columns
+                    if col in zone_map
+                }
+                if rename:
+                    hourly_load_profiles = hourly_load_profiles.rename(columns=rename)
+                    hourly_load_profiles = hourly_load_profiles.T.groupby(level=0).sum().T
             if not all([col in hourly_load_profiles.columns for col in cols]):
                 raise KeyError(
                     f"One or more of the regions {cols} is not included in your "

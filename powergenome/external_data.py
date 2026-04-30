@@ -615,6 +615,6 @@ def insert_user_tx_costs(tx_df: pd.DataFrame, user_costs: pd.DataFrame) -> pd.Da
     tx_df = pd.concat([tx_df, unused_line_df[cols]], ignore_index=True)
     tx_df["Network_Lines"] = range(1, len(tx_df) + 1)
     tx_df["Line_Max_Flow_MW"] = tx_df["Line_Max_Flow_MW"].fillna(0)
-    tx_df["Line_Min_Flow_MW"] = tx_df["Line_Max_Flow_MW"].fillna(0)
+    tx_df["Line_Min_Flow_MW"] = tx_df["Line_Min_Flow_MW"].fillna(0)
 
     return tx_df
